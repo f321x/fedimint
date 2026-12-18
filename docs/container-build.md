@@ -1,16 +1,16 @@
 # Building a fedimintd container without Nix
 
-The `v0.13.1-cherry-picks` branch carries the disk-write reductions that used to live in
-the separate `lowio/v0.11.2-rc.0` patch series:
+The `v0.13.1-lowio` branch is based on `v0.13.1-cherry-picks` and carries both:
 
-- `perf(rocksdb): recycle WAL files and flush less often`
-- `perf(consensus): write a round's AlephBFT backup units in one commit`
-- `fix(consensus): keep loading each AlephBFT backup unit once`
+- the disk-write reductions first prepared on `v0.13.1-cherry-picks`:
+  - `perf(rocksdb): recycle WAL files and flush less often`
+  - `perf(consensus): write a round's AlephBFT backup units in one commit`
+  - `fix(consensus): keep loading each AlephBFT backup unit once`
+- the ported `FM_ROCKSDB_WAL_SYNC_INTERVAL_MS` out-of-tree patch from
+  `lowio/v0.11.2-rc.0`, which bounds the RocksDB commit `fsync` rate when enabled.
 
-Because those changes are part of the branch, the old
-`FM_ROCKSDB_WAL_SYNC_INTERVAL_MS` out-of-tree patch (and its runtime environment variable)
-is no longer needed. This document only describes how to build a `fedimintd` image for
-testing this branch.
+See [`docs/low-io-patch.md`](low-io-patch.md) for what the interval patch does, how it
+interacts with WAL recycling, and the durability trade-off it accepts.
 
 ## Building
 
@@ -36,6 +36,8 @@ working tree but warns, because the version stamped into the binary is still the
 [Container]
 Image=localhost/fedimintd:lowio
 Pull=never
+# Optional: batch WAL fsyncs instead of syncing every commit (see docs/low-io-patch.md).
+# Environment=FM_ROCKSDB_WAL_SYNC_INTERVAL_MS=5000
 ```
 
 The image keeps the same entrypoint, `FM_DATA_DIR=/data`, workdir, volume and exposed ports
@@ -80,7 +82,9 @@ only see git-tracked files and would otherwise silently build unpatched source.
 
 The branch does not change any consensus wire format relative to `v0.13.1`; it only changes
 local RocksDB and AlephBFT backup persistence. A binary built from this branch can run in a
-federation with guardians on the `v0.13.1` release tag in either direction.
+federation with guardians on the `v0.13.1` release tag in either direction. The
+`FM_ROCKSDB_WAL_SYNC_INTERVAL_MS` patch changes only local fsync timing, with the same
+compatibility.
 
 The `code_version` written into `ServerConfigConsensus` during DKG comes from the crate
 version (`0.13.1`), not from the git hash stamped into the binary; the hash is only reported

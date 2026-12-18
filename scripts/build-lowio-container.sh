@@ -67,6 +67,8 @@ Quadlet:
     [Container]
     Image=localhost/fedimintd:lowio
     Pull=never
+    # Optional, batches WAL fsyncs (see docs/low-io-patch.md):
+    # Environment=FM_ROCKSDB_WAL_SYNC_INTERVAL_MS=5000
 
     systemctl --user daemon-reload
     systemctl --user restart <your-fedimintd>.service

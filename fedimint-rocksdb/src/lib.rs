@@ -9,6 +9,8 @@ use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fedimint_core::db::{
@@ -22,9 +24,12 @@ pub use rocksdb;
 use rocksdb::{
     DBRecoveryMode, OptimisticTransactionDB, OptimisticTransactionOptions, WriteOptions,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::envs::{FM_ROCKSDB_BLOCK_CACHE_SIZE_ENV, FM_ROCKSDB_WRITE_BUFFER_SIZE_ENV};
+use crate::envs::{
+    FM_ROCKSDB_BLOCK_CACHE_SIZE_ENV, FM_ROCKSDB_WAL_SYNC_INTERVAL_MS_ENV,
+    FM_ROCKSDB_WRITE_BUFFER_SIZE_ENV,
+};
 
 // turn an `iter` into a `Stream` where every `next` is ran inside
 // `block_in_place` to offload the blocking calls
@@ -41,10 +46,101 @@ where
     })
 }
 
+/// Decides which commits get an `fsync`.
+///
+/// Upstream `fsync`s every commit. Because `AlephBFT` persists its backup
+/// units to RocksDB on the consensus critical path (once per round after unit
+/// batching, or a few dozen times per second without it, even while the
+/// federation is idle), that turns into a constant stream of tiny synchronous
+/// writes. On copy-on-write filesystems each one costs a full extent
+/// allocation plus checksum updates, amplifying tiny records into megabytes
+/// per second of physical writes.
+///
+/// When an interval is configured, commits are written without `fsync` and a
+/// `flush_wal(true)` is issued at most once per interval instead. That call
+/// syncs *every* live WAL file, so it also makes all preceding un-synced
+/// commits durable — this is group commit, not "durability off".
+///
+/// Un-synced commits still reach the OS page cache, so they survive process
+/// death, `SIGKILL`, OOM-kill and container restarts. A power loss or kernel
+/// panic can discard them, back to the last synced commit. (That assumes the
+/// host page cache is the last buffer in the stack; a hypervisor or network
+/// block device caching underneath it can widen the window.)
+///
+/// The sync is claimed at *commit* time, not when a transaction is opened.
+/// `begin_transaction` also serves read-only transactions, which are dropped
+/// without committing — letting one claim the interval would mean the `fsync`
+/// was accounted for but never performed, leaving the window unbounded.
 #[derive(Debug)]
-pub struct RocksDb(rocksdb::OptimisticTransactionDB);
+struct WalSyncPolicy {
+    /// `None` means "`fsync` every commit" (the default).
+    interval: Option<Duration>,
+    epoch: Instant,
+    /// Millis since `epoch` from which the next commit may claim the sync slot.
+    /// Starts at 0 so the first commit after opening is always `fsync`-ed.
+    next_sync_millis: AtomicU64,
+}
 
-pub struct RocksDbTransaction<'a>(rocksdb::Transaction<'a, rocksdb::OptimisticTransactionDB>);
+impl WalSyncPolicy {
+    fn from_env() -> Result<Self, RocksDbOpenError> {
+        Ok(Self::new(parse_env_wal_sync_interval()?))
+    }
+
+    fn new(interval: Option<Duration>) -> Self {
+        Self {
+            interval,
+            epoch: Instant::now(),
+            next_sync_millis: AtomicU64::new(0),
+        }
+    }
+
+    /// Claim this interval's explicit sync, if one is due.
+    ///
+    /// Returns `true` for exactly one caller per interval; that caller must then
+    /// actually perform the sync. Call this only *after* a commit succeeds — a
+    /// claim that does not result in an `fsync` silently widens the window.
+    ///
+    /// Always `false` when no interval is configured: those commits were already
+    /// `fsync`-ed by `WriteOptions`, so an extra flush would be a second,
+    /// redundant `fsync` on the default path.
+    fn claim_sync(&self) -> bool {
+        let Some(interval) = self.interval else {
+            return false;
+        };
+
+        // Saturating conversions: a `u64` of milliseconds cannot realistically
+        // overflow within a process lifetime (~584 million years).
+        let now = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let interval = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        let deadline = self.next_sync_millis.load(Ordering::Relaxed);
+
+        if now < deadline {
+            return false;
+        }
+
+        // Compare-and-swap so that exactly one of several concurrent
+        // transactions claims the sync for this interval.
+        self.next_sync_millis
+            .compare_exchange(
+                deadline,
+                now.saturating_add(interval),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
+#[derive(Debug)]
+pub struct RocksDb {
+    db: rocksdb::OptimisticTransactionDB,
+    wal_sync: WalSyncPolicy,
+}
+
+pub struct RocksDbTransaction<'a>(
+    rocksdb::Transaction<'a, rocksdb::OptimisticTransactionDB>,
+    &'a RocksDb,
+);
 
 #[bon::bon]
 impl RocksDb {
@@ -78,35 +174,53 @@ where
 impl RocksDb {
     fn open_blocking_unlocked(db_path: &Path) -> Result<RocksDb, RocksDbOpenError> {
         let mut opts = get_default_options()?;
-        // Synchronous writes (set_sync(true)) ensure completed writes are
-        // durable, but a SIGKILL mid-write can still leave a truncated WAL tail
-        // record. TolerateCorruptedTailRecords (RocksDB's own default) discards
-        // only incomplete tail records — no committed data is lost.
-        // AbsoluteConsistency was used previously but made the database
-        // permanently unrecoverable after any unclean shutdown.
-        // See: https://github.com/fedimint/fedimint/issues/8072
+        let wal_sync = WalSyncPolicy::from_env()?;
+        // WAL recovery mode is PointInTime unconditionally. Two independent
+        // reasons:
         //
-        // WAL files are recycled rather than created anew at every memtable
-        // switch. Every commit syncs the WAL, and on ext4 a sync that grows a
-        // file also commits a journal transaction for its new size; a recycled
-        // file already has its full size, so a sync writes only the data.
-        // RocksDB disables recycling under TolerateCorruptedTailRecords: a
-        // recycled file's tail still holds records from its previous use,
-        // which PointInTime recognizes by their log number and treats as the
-        // end of the log. After an unclean shutdown it recovers the same
-        // synced prefix. It differs on corruption in the middle of a WAL (a
-        // failing disk rather than a crash): PointInTime opens the database
-        // with the writes before the corruption, where
+        // - WAL files are recycled rather than created anew at every memtable
+        //   switch. Every commit syncs the WAL, and on ext4 a sync that grows a
+        //   file also commits a journal transaction for its new size; a recycled
+        //   file already has its full size, so a sync writes only the data.
+        //   RocksDB disables recycling under TolerateCorruptedTailRecords: a
+        //   recycled file's tail still holds records from its previous use,
+        //   which PointInTime recognizes by their log number and treats as the
+        //   end of the log.
+        // - When `FM_ROCKSDB_WAL_SYNC_INTERVAL_MS` is set, several WAL files can
+        //   hold un-synced commits at once and kernel writeback across separate
+        //   files is unordered. A retired WAL can lose its tail while a newer one
+        //   persists fully; TolerateCorruptedTailRecords would silently stop
+        //   reading the torn file and then replay the newer one in full, leaving
+        //   a hole in the middle. PointInTime stops at the first gap, yielding a
+        //   consistent prefix of committed transactions.
+        //
+        // After an unclean shutdown PointInTime recovers the same synced (or
+        // committed, with an interval) prefix. It differs on corruption in the
+        // middle of a WAL (a failing disk rather than a crash): PointInTime
+        // opens the database with the writes before the corruption, where
         // TolerateCorruptedTailRecords refuses to open it.
         opts.set_wal_recovery_mode(DBRecoveryMode::PointInTime);
         opts.set_recycle_log_file_num(WAL_RECYCLE_FILES);
+
+        if let Some(interval) = wal_sync.interval {
+            // Warn, not debug: this is a durability relaxation that applies to
+            // every process reading the env var, and it must be visible at
+            // default log levels.
+            warn!(
+                target: "fedimint-rocksdb",
+                interval_ms = interval.as_millis(),
+                path = %db_path.display(),
+                "Durability relaxed: commits are not individually fsynced"
+            );
+        }
+
         let db: rocksdb::OptimisticTransactionDB =
             rocksdb::OptimisticTransactionDB::<rocksdb::SingleThreaded>::open(&opts, db_path)?;
-        Ok(RocksDb(db))
+        Ok(RocksDb { db, wal_sync })
     }
 
     pub fn inner(&self) -> &rocksdb::OptimisticTransactionDB {
-        &self.0
+        &self.db
     }
 }
 
@@ -173,6 +287,45 @@ fn parse_env_size(env_name: &'static str) -> Result<Option<usize>, RocksDbOpenEr
         return Err(RocksDbOpenError::EnvNotPowerOfTwo { var: env_name });
     }
     Ok(Some(size))
+}
+
+/// Upper bound on the configurable sync interval. Beyond this the setting
+/// stops being "bounded durability" and becomes "effectively never sync", which
+/// is much more likely to be a typo or a seconds/milliseconds mix-up than an
+/// intent.
+const MAX_WAL_SYNC_INTERVAL_MS: u64 = 60_000;
+
+/// Parse [`FM_ROCKSDB_WAL_SYNC_INTERVAL_MS_ENV`].
+///
+/// Unset or `0` yields `None`, meaning every commit is `fsync`-ed.
+fn parse_env_wal_sync_interval() -> Result<Option<Duration>, RocksDbOpenError> {
+    let Ok(var) = std::env::var(FM_ROCKSDB_WAL_SYNC_INTERVAL_MS_ENV) else {
+        return Ok(None);
+    };
+    parse_env_wal_sync_interval_from(Some(&var))
+}
+
+/// Env-independent core of [`parse_env_wal_sync_interval`], so it is testable
+/// without mutating process-global state.
+fn parse_env_wal_sync_interval_from(
+    var: Option<&str>,
+) -> Result<Option<Duration>, RocksDbOpenError> {
+    let Some(var) = var else {
+        return Ok(None);
+    };
+    let millis: u64 =
+        FromStr::from_str(var.trim()).map_err(|source| RocksDbOpenError::EnvParse {
+            var: FM_ROCKSDB_WAL_SYNC_INTERVAL_MS_ENV,
+            source,
+        })?;
+    if millis > MAX_WAL_SYNC_INTERVAL_MS {
+        return Err(RocksDbOpenError::EnvOutOfRange {
+            var: FM_ROCKSDB_WAL_SYNC_INTERVAL_MS_ENV,
+            value: millis,
+            max: MAX_WAL_SYNC_INTERVAL_MS,
+        });
+    }
+    Ok((millis != 0).then(|| Duration::from_millis(millis)))
 }
 
 fn get_default_options() -> Result<rocksdb::Options, RocksDbOpenError> {
@@ -249,8 +402,7 @@ pub enum RocksDbOpenError {
     #[error(transparent)]
     Lock(#[from] DbLockError),
 
-    /// A size override in the environment is not a number, or is too large
-    /// for a `usize`.
+    /// An environment override is not a valid number for its type.
     #[error("Could not parse {var}")]
     EnvParse {
         /// The environment variable.
@@ -258,6 +410,17 @@ pub enum RocksDbOpenError {
         /// Why its value could not be parsed.
         #[source]
         source: std::num::ParseIntError,
+    },
+
+    /// An environment override exceeds its accepted range.
+    #[error("{var} is {value}, which exceeds the maximum of {max}")]
+    EnvOutOfRange {
+        /// The environment variable.
+        var: &'static str,
+        /// The configured value.
+        value: u64,
+        /// The largest accepted value.
+        max: u64,
     },
 
     /// A size override in the environment is not a power of two.
@@ -274,13 +437,25 @@ pub enum RocksDbOpenError {
 
 impl From<rocksdb::OptimisticTransactionDB> for RocksDb {
     fn from(db: OptimisticTransactionDB) -> Self {
-        RocksDb(db)
+        // This conversion cannot report errors, so a malformed interval falls
+        // back to the conservative "fsync every commit" behaviour. The path
+        // fedimintd actually uses (`open_blocking_unlocked`) surfaces the error
+        // at startup instead.
+        let wal_sync = WalSyncPolicy::from_env().unwrap_or_else(|err| {
+            warn!(
+                target: "fedimint-rocksdb",
+                err = %err,
+                "Ignoring invalid WAL sync interval, syncing every commit"
+            );
+            WalSyncPolicy::new(None)
+        });
+        RocksDb { db, wal_sync }
     }
 }
 
 impl From<RocksDb> for rocksdb::OptimisticTransactionDB {
     fn from(db: RocksDb) -> Self {
-        db.0
+        db.db
     }
 }
 
@@ -316,10 +491,21 @@ impl IRawDatabase for RocksDb {
         optimistic_options.set_snapshot(true);
 
         let mut write_options = WriteOptions::default();
-        // Make sure we never lose data on unclean shutdown
-        write_options.set_sync(true);
+        // Make sure we never lose data on unclean shutdown, unless the operator
+        // explicitly opted into a bounded window via
+        // `FM_ROCKSDB_WAL_SYNC_INTERVAL_MS`. See `WalSyncPolicy`.
+        //
+        // Deliberately NOT decided here: this is also the entry point for
+        // read-only transactions (`begin_transaction_nc`), which are dropped
+        // without ever committing. Deciding here would let a reader consume the
+        // interval's sync and never perform it. The sync is issued explicitly
+        // after a successful commit instead.
+        write_options.set_sync(self.wal_sync.interval.is_none());
 
-        RocksDbTransaction(self.0.transaction_opt(&write_options, &optimistic_options))
+        RocksDbTransaction(
+            self.db.transaction_opt(&write_options, &optimistic_options),
+            self,
+        )
     }
 
     fn checkpoint(&self, backup_path: &Path) -> DatabaseResult<()> {
@@ -331,9 +517,9 @@ impl IRawDatabase for RocksDb {
         // file would ever be reused. Flushing here switches the WAL with
         // deletions enabled; the checkpoint's own flush then finds an empty
         // memtable and creates no WAL.
-        self.0.flush().map_err(DatabaseError::backend)?;
+        self.db.flush().map_err(DatabaseError::backend)?;
         let checkpoint =
-            rocksdb::checkpoint::Checkpoint::new(&self.0).map_err(DatabaseError::backend)?;
+            rocksdb::checkpoint::Checkpoint::new(&self.db).map_err(DatabaseError::backend)?;
         checkpoint
             .create_checkpoint(backup_path)
             .map_err(DatabaseError::backend)?;
@@ -487,9 +673,22 @@ impl IDatabaseTransactionOps for RocksDbTransaction<'_> {}
 #[async_trait]
 impl IRawDatabaseTransaction for RocksDbTransaction<'_> {
     async fn commit_tx(self) -> DatabaseResult<()> {
+        let db = self.1;
         fedimint_core::runtime::block_in_place(|| {
             match self.0.commit() {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // Only a commit that actually succeeded may claim the
+                    // interval's sync, so read-only and rolled-back
+                    // transactions cannot consume it without performing it.
+                    if db.wal_sync.claim_sync() {
+                        // Syncs every live WAL, so this also makes all
+                        // preceding un-synced commits durable.
+                        if let Err(err) = db.db.flush_wal(true) {
+                            return Err(DatabaseError::backend(err));
+                        }
+                    }
+                    Ok(())
+                }
                 Err(err) => {
                     // `Busy` means another transaction wrote a key this one also wrote,
                     // after our snapshot was taken. `TryAgain` means RocksDB could not
@@ -611,6 +810,151 @@ impl IDatabaseTransactionOps for RocksDbReadOnlyTransaction<'_> {}
 impl IRawDatabaseTransaction for RocksDbReadOnlyTransaction<'_> {
     async fn commit_tx(self) -> DatabaseResult<()> {
         panic!("Cannot commit a read only transaction");
+    }
+}
+
+#[cfg(test)]
+mod wal_sync_policy_tests {
+    use super::*;
+
+    /// With no interval configured, `WriteOptions` already `fsync`s every
+    /// commit, so the commit path must not issue a second, redundant flush.
+    #[test]
+    fn no_explicit_sync_when_disabled() {
+        let policy = WalSyncPolicy::new(None);
+        for _ in 0..100 {
+            assert!(
+                !policy.claim_sync(),
+                "default path must not add an extra fsync on top of set_sync(true)"
+            );
+        }
+    }
+
+    #[test]
+    fn syncs_first_commit_then_rate_limits() {
+        let policy = WalSyncPolicy::new(Some(Duration::from_secs(30)));
+
+        // The commit right after opening must be durable.
+        assert!(policy.claim_sync());
+
+        // Everything within the interval rides on that fsync.
+        for _ in 0..100 {
+            assert!(!policy.claim_sync());
+        }
+    }
+
+    #[test]
+    fn syncs_again_once_interval_elapses() {
+        let policy = WalSyncPolicy::new(Some(Duration::from_millis(50)));
+
+        assert!(policy.claim_sync());
+        assert!(!policy.claim_sync());
+
+        std::thread::sleep(Duration::from_millis(75));
+
+        // A new interval means a new fsync, which also makes every commit
+        // skipped above durable.
+        assert!(policy.claim_sync());
+        assert!(!policy.claim_sync());
+    }
+
+    #[test]
+    fn only_one_concurrent_commit_claims_the_sync() {
+        let policy = std::sync::Arc::new(WalSyncPolicy::new(Some(Duration::from_secs(30))));
+        let claims = std::sync::Arc::new(AtomicU64::new(0));
+
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let policy = policy.clone();
+                let claims = claims.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        if policy.claim_sync() {
+                            claims.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for thread in threads {
+            thread.join().expect("thread panicked");
+        }
+
+        // Racing transactions must not each take the slot for one interval.
+        assert_eq!(claims.load(Ordering::Relaxed), 1);
+    }
+
+    /// Regression test: opening transactions must not consume the interval's
+    /// sync. `begin_transaction` also serves read-only transactions, which are
+    /// dropped without committing, so claiming there would account for an
+    /// `fsync` that never happens and leave the un-synced window unbounded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_only_transactions_do_not_consume_the_sync() {
+        let dir = tempfile::Builder::new()
+            .prefix("fm-walsync")
+            .tempdir()
+            .expect("tempdir");
+
+        let db = RocksDb::open_blocking_unlocked(&dir.path().join("db")).expect("open");
+        // Simulate a configured interval without touching process-global env.
+        let db = RocksDb {
+            wal_sync: WalSyncPolicy::new(Some(Duration::from_millis(1))),
+            ..db
+        };
+
+        // Well past the interval, so any claim would be granted.
+        std::thread::sleep(Duration::from_millis(5));
+
+        for _ in 0..50 {
+            let tx = db.begin_transaction().await;
+            drop(tx);
+        }
+
+        assert_eq!(
+            db.wal_sync.next_sync_millis.load(Ordering::Relaxed),
+            0,
+            "opening (and dropping) transactions must leave the sync unclaimed"
+        );
+
+        // A real commit does claim it.
+        let mut tx = db.begin_transaction().await;
+        tx.raw_insert_bytes(b"k", b"v").await.expect("insert");
+        tx.commit_tx().await.expect("commit");
+
+        assert_ne!(
+            db.wal_sync.next_sync_millis.load(Ordering::Relaxed),
+            0,
+            "a committed transaction must claim the sync"
+        );
+    }
+
+    #[test]
+    fn rejects_absurd_intervals() {
+        assert!(
+            parse_env_wal_sync_interval_from(Some(&MAX_WAL_SYNC_INTERVAL_MS.to_string())).is_ok()
+        );
+        assert!(
+            parse_env_wal_sync_interval_from(Some(&(MAX_WAL_SYNC_INTERVAL_MS + 1).to_string()))
+                .is_err(),
+            "an interval past the cap must be rejected, not silently disable syncing"
+        );
+        assert!(parse_env_wal_sync_interval_from(Some(&u64::MAX.to_string())).is_err());
+    }
+
+    #[test]
+    fn zero_and_unset_mean_sync_every_commit() {
+        // Guards the default: the patch must be inert unless opted into.
+        assert_eq!(parse_env_wal_sync_interval_from(None).expect("valid"), None);
+        assert_eq!(
+            parse_env_wal_sync_interval_from(Some("0")).expect("valid"),
+            None
+        );
+        assert_eq!(
+            parse_env_wal_sync_interval_from(Some(" 5000 ")).expect("valid"),
+            Some(Duration::from_secs(5))
+        );
+        assert!(parse_env_wal_sync_interval_from(Some("nonsense")).is_err());
     }
 }
 
